@@ -1,16 +1,176 @@
 name: Setup Linux native dependencies
 description: >
-  Installs the native tools and libraries a Linux build of this workspace
-  needs: EGL development files, which `khronos-egl` (via `wgpu-hal`) locates
-  through pkg-config, and nasm for rav1e's x86_64 SIMD kernels. Every Linux
-  job needs the same list, so it lives here once.
+  Provisions locked Linux native tools and libraries (EGL via libglvnd/mesa,
+  pkg-config, and nasm) from the repository's root flake.nix without touching
+  Ubuntu apt archives or setting a global LD_LIBRARY_PATH, CC, CXX, or AR.
+
 runs:
   using: composite
   steps:
-    - name: Install Linux dependencies
+    - name: Install Nix
+      uses: DeterminateSystems/nix-installer-action@v23
+
+    - name: Restore Magic Nix Cache
+      uses: DeterminateSystems/magic-nix-cache-action@v15
+
+    - name: Provision Linux dependencies from flake.nix
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        flake_dir="$(cd "${ACTION_PATH}/../../.." && pwd)"
+        if [ ! -f "${flake_dir}/flake.nix" ]; then
+          echo "::error::flake.nix not found at ${flake_dir}"
+          exit 1
+        fi
+
+        env_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/mediax-nix-env.XXXXXX")"
+        trap 'rm -rf "${env_dir}"' EXIT
+
+        out_json="${env_dir}/default.json"
+        nix print-dev-env --json "path:${flake_dir}#default" > "${out_json}"
+
+        python3 - "${GITHUB_ENV}" "${out_json}" <<'PY'
+        import json
+        import os
+        import shlex
+        import sys
+
+        github_env = sys.argv[1]
+        json_path = sys.argv[2]
+
+        def dedup(items):
+            seen = set()
+            out = []
+            for item in items:
+                if item and item not in seen:
+                    seen.add(item)
+                    out.append(item)
+            return out
+
+        def is_system_bin(entry):
+            return entry in (
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+            )
+
+        with open(json_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        variables = data.get("variables", {})
+
+        def exported(name):
+            entry = variables.get(name)
+            if entry and entry.get("type") == "exported":
+                return entry.get("value", "")
+            return ""
+
+        nix_path_dirs = dedup(
+            p for p in exported("PATH").split(":") if p.startswith("/nix/store/")
+        )
+        pkg_config_dirs = dedup(p for p in exported("PKG_CONFIG_PATH").split(":") if p)
+        cflags_tokens = shlex.split(exported("NIX_CFLAGS_COMPILE"))
+        ldflags_tokens = shlex.split(exported("NIX_LDFLAGS"))
+
+        extra_exports = {}
+        for key, entry in variables.items():
+            if (
+                entry.get("type") == "exported"
+                and entry.get("value")
+                and key.startswith(
+                    (
+                        "NIX_CC_WRAPPER_TARGET_HOST_",
+                        "NIX_BINTOOLS_WRAPPER_TARGET_HOST_",
+                        "NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_",
+                    )
+                )
+            ):
+                extra_exports[key] = entry["value"]
+
+        # Insert Nix bin dirs after ~/.cargo/bin, $RUNNER_TEMP, and toolchain
+        # prefixes, and right before the first standard system bin directory.
+        current_path = [p for p in os.environ.get("PATH", "").split(":") if p]
+        filtered_current = [p for p in current_path if p not in nix_path_dirs]
+        insert_at = next(
+            (idx for idx, entry in enumerate(filtered_current) if is_system_bin(entry)),
+            len(filtered_current),
+        )
+        new_path = dedup(
+            filtered_current[:insert_at] + nix_path_dirs + filtered_current[insert_at:]
+        )
+
+        # Preserve any caller-supplied PKG_CONFIG_PATH ahead of Nix entries.
+        existing_pkg_config = [
+            p for p in os.environ.get("PKG_CONFIG_PATH", "").split(":") if p
+        ]
+        merged_pkg_config = dedup(existing_pkg_config + pkg_config_dirs)
+
+        exports = {
+            "PATH": ":".join(new_path),
+        }
+        if merged_pkg_config:
+            exports["PKG_CONFIG_PATH"] = ":".join(merged_pkg_config)
+
+        def dedup_flag_pairs(tokens):
+            seen = set()
+            out = []
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok in ("-isystem", "-I", "-L", "-rpath") and i + 1 < len(tokens):
+                    pair = (tok, tokens[i + 1])
+                    if pair not in seen:
+                        seen.add(pair)
+                        out.extend(pair)
+                    i += 2
+                else:
+                    if tok not in seen:
+                        seen.add(tok)
+                        out.append(tok)
+                    i += 1
+            return out
+
+        existing_cflags = shlex.split(os.environ.get("NIX_CFLAGS_COMPILE", ""))
+        merged_cflags = dedup_flag_pairs(existing_cflags + cflags_tokens)
+        if merged_cflags:
+            exports["NIX_CFLAGS_COMPILE"] = " ".join(merged_cflags)
+
+        existing_ldflags = shlex.split(os.environ.get("NIX_LDFLAGS", ""))
+        merged_ldflags = dedup_flag_pairs(existing_ldflags + ldflags_tokens)
+        if "-rpath" not in merged_ldflags:
+            raise SystemExit("Expected -rpath entries in NIX_LDFLAGS from flake.nix")
+        exports["NIX_LDFLAGS"] = " ".join(merged_ldflags)
+
+        exports.update(extra_exports)
+
+        # Never set global LD_LIBRARY_PATH, CC, CXX, or AR.
+        for forbidden in ("LD_LIBRARY_PATH", "CC", "CXX", "AR"):
+            assert forbidden not in exports, f"forbidden global env export: {forbidden}"
+
+        with open(github_env, "a", encoding="utf-8") as out:
+            for key, value in exports.items():
+                if "\n" in value:
+                    raise SystemExit(f"Unexpected newline in exported variable {key}")
+                out.write(f"{key}={value}\n")
+        PY
+
+    - name: Verify provisioned Linux environment
       shell: bash
       run: |
-        sudo apt-get -c "$GITHUB_WORKSPACE/.github/apt.conf" update
-        sudo apt-get -c "$GITHUB_WORKSPACE/.github/apt.conf" install -y \
-          libegl-dev \
-          nasm
+        set -euo pipefail
+        for forbidden in LD_LIBRARY_PATH CC CXX AR; do
+          if [ -n "${!forbidden:-}" ]; then
+            echo "::error::${forbidden} must not be set globally by setup-linux-deps"
+            exit 1
+          fi
+        done
+        command -v cc
+        command -v ld
+        command -v pkg-config
+        command -v nasm
+        pkg-config --exists egl

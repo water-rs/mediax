@@ -51,7 +51,8 @@ jobs:
               - 'codec/src/fixtures/**'
               - '.github/workflows/ci.yml'
               - '.github/actions/**'
-              - '.github/apt.conf'
+              - 'flake.nix'
+              - 'flake.lock'
             format:
               - '**/*.rs'
               - 'rustfmt.toml'
