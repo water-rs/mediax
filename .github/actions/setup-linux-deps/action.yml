@@ -1,8 +1,9 @@
 name: Setup Linux native dependencies
 description: >
   Provisions locked Linux native tools and libraries (EGL via libglvnd/mesa,
-  pkg-config, and nasm) from the repository's root flake.nix without touching
-  Ubuntu apt archives or setting a global LD_LIBRARY_PATH, CC, CXX, or AR.
+  Vulkan Lavapipe software driver via vulkan-loader/mesa, pkg-config, and nasm)
+  from the repository's root flake.nix without touching Ubuntu apt archives or
+  setting a global LD_LIBRARY_PATH, CC, CXX, or AR.
 
 runs:
   using: composite
@@ -33,6 +34,7 @@ runs:
         nix print-dev-env --json "path:${flake_dir}#default" > "${out_json}"
 
         python3 - "${GITHUB_ENV}" "${out_json}" <<'PY'
+        import glob
         import json
         import os
         import shlex
@@ -78,6 +80,25 @@ runs:
         ldflags_tokens = shlex.split(exported("NIX_LDFLAGS"))
 
         extra_exports = {}
+        for key in ("WGPU_BACKEND", "GALLIUM_OVERRIDE_CPU_CAPS"):
+            val = exported(key)
+            if val:
+                extra_exports[key] = val
+
+        mesa_lib = exported("MEDIAX_NIX_MESA_LIB")
+        if not mesa_lib:
+            raise SystemExit("flake.nix default shell did not export MEDIAX_NIX_MESA_LIB")
+        icd_matches = sorted(
+            glob.glob(os.path.join(mesa_lib, "share", "vulkan", "icd.d", "lvp_icd.*.json"))
+        )
+        if len(icd_matches) != 1:
+            raise SystemExit(
+                f"Expected exactly one Lavapipe ICD manifest under {mesa_lib}, found: {icd_matches}"
+            )
+        icd_path = icd_matches[0]
+        extra_exports["VK_DRIVER_FILES"] = icd_path
+        extra_exports["VK_ICD_FILENAMES"] = icd_path
+
         for key, entry in variables.items():
             if (
                 entry.get("type") == "exported"
@@ -174,3 +195,5 @@ runs:
         command -v pkg-config
         command -v nasm
         pkg-config --exists egl
+        test -f "${VK_DRIVER_FILES}"
+        test "${VK_ICD_FILENAMES}" = "${VK_DRIVER_FILES}"

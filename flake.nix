@@ -22,10 +22,14 @@
           rpathLibs = [
             pkgs.libglvnd
             pkgs.mesa
+            pkgs.vulkan-loader
           ];
 
           rpathFlags = pkgsList:
             lib.concatMapStringsSep " " (p: "-rpath ${lib.getLib p}/lib") pkgsList;
+
+          icdArch = if pkgs.stdenv.hostPlatform.isx86_64 then "x86_64" else "aarch64";
+          lavapipeIcd = "${lib.getLib pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${icdArch}.json";
         in
         {
           default = pkgs.mkShell {
@@ -36,7 +40,14 @@
             buildInputs = [
               pkgs.libglvnd
               pkgs.mesa
+              pkgs.vulkan-loader
+              pkgs.vulkan-headers
             ];
+            MEDIAX_NIX_MESA_LIB = "${lib.getLib pkgs.mesa}";
+            VK_DRIVER_FILES = lavapipeIcd;
+            VK_ICD_FILENAMES = lavapipeIcd;
+            WGPU_BACKEND = "vulkan";
+            GALLIUM_OVERRIDE_CPU_CAPS = "avx";
             NIX_LDFLAGS = rpathFlags rpathLibs;
           };
         }
